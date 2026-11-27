@@ -163,6 +163,7 @@ db.collection('categories').orderBy('order', 'asc').onSnapshot(snap => {
   renderCategoriesList();
   renderCategorySelect();
   renderItemsList(); // refresh category names shown on item rows
+  if (typeof renderStats === 'function') renderStats();
 });
 
 function renderCategorySelect() {
@@ -247,6 +248,7 @@ db.collection('items').orderBy('order', 'asc').onSnapshot(snap => {
   ITEMS = snap.docs.map(d => ({ id: d.id, ...d.data() }));
   renderItemsList();
   renderCategoriesList();
+  if (typeof renderStats === 'function') renderStats();
 });
 
 function renderItemsList() {
@@ -390,6 +392,7 @@ db.collection('orders').orderBy('createdAt', 'desc').onSnapshot(snap => {
   }
   ORDERS = snap.docs.map(d => ({ id: d.id, ...d.data() }));
   renderOrdersList();
+  if (typeof renderStats === 'function') renderStats();
   ordersLoadedOnce = true;
 });
 
@@ -448,3 +451,183 @@ window.deleteOrder = async function (id) {
   if (!confirm('حذف هذا الطلب؟')) return;
   await db.collection('orders').doc(id).delete();
 };
+
+
+// ================= STATS (الإحصاءات) =================
+let STATS = [];            // docs من مجموعة stats (يوم لكل مستند)
+let statsRange = 7;        // 1 = اليوم، 7، 30، 0 = الكل
+let statsUnsub = null;
+let statsRaf = 0;
+
+// نستمع لمجموعة الإحصاءات بعد تسجيل الدخول (لأن قواعد القراءة غالباً تتطلب مستخدم مسجّل)
+auth.onAuthStateChanged(user => {
+  if (!user) { if (statsUnsub) { statsUnsub(); statsUnsub = null; } return; }
+  if (statsUnsub) return;
+  statsUnsub = db.collection('stats').orderBy('date', 'desc').limit(400).onSnapshot(snap => {
+    STATS = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    const w = document.getElementById('stWarn');
+    if (w) w.style.display = 'none';
+    renderStats();
+  }, err => {
+    console.warn('stats listener', err);
+    const w = document.getElementById('stWarn');
+    if (w) {
+      w.style.display = 'block';
+      w.textContent = 'إحصاءات الزيارات والمشاهدات غير متاحة بعد — أضف قاعدة مجموعة stats في Firestore Rules (موجودة في ملف README). إحصاءات الطلبات تعمل بشكل طبيعي.';
+    }
+    STATS = [];
+    renderStats();
+  });
+});
+
+document.getElementById('stRange').addEventListener('click', e => {
+  const b = e.target.closest('button[data-r]');
+  if (!b) return;
+  statsRange = parseInt(b.dataset.r, 10);
+  document.querySelectorAll('#stRange button').forEach(x => x.classList.toggle('on', x === b));
+  renderStats();
+});
+document.querySelector('[data-tab="stats"]').addEventListener('click', () => renderStats());
+
+function dayKey(d) {
+  const p = n => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+}
+function orderDate(o) {
+  return o.createdAt && o.createdAt.toDate ? o.createdAt.toDate() : new Date();
+}
+function fmtMoney(n) {
+  return (Math.round(n * 100) / 100).toLocaleString('en-US', { maximumFractionDigits: 2 }) + ' ₪';
+}
+function statsBars(rows, fmt) {
+  if (!rows.length) return '<div class="st-empty">لا توجد بيانات في هذه الفترة بعد.</div>';
+  const max = Math.max(1, ...rows.map(r => r.value));
+  return rows.map(r => `
+    <div class="st-bar">
+      <div class="st-bar-top"><span>${escapeHtml(r.label)}</span><b>${fmt ? fmt(r) : r.value}</b></div>
+      <div class="st-track"><i style="width:${Math.max(2, r.value / max * 100).toFixed(1)}%"></i></div>
+    </div>`).join('');
+}
+
+function renderStats() {
+  if (statsRaf) return;
+  statsRaf = requestAnimationFrame(() => { statsRaf = 0; doRenderStats(); });
+}
+
+function doRenderStats() {
+  const panel = document.getElementById('panel-stats');
+  if (!panel || !panel.classList.contains('active')) return;   // لا نحسب إلا والتبويب مفتوح
+
+  // ---- نطاق التاريخ ----
+  const now = new Date();
+  const todayKey = dayKey(now);
+  let startKey = '0000-00-00';
+  if (statsRange > 0) {
+    const s = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (statsRange - 1));
+    startKey = dayKey(s);
+  }
+  const inRange = k => k >= startKey && k <= todayKey;
+
+  const orders = ORDERS.filter(o => inRange(dayKey(orderDate(o))));
+  const stats = STATS.filter(s => s.date && inRange(s.date));
+
+  // ---- مؤشرات رئيسية ----
+  const revenue = orders.reduce((t, o) => t + (+o.total || 0), 0);
+  const visits = stats.reduce((t, s) => t + (s.visits || 0), 0);
+  const cartAdds = stats.reduce((t, s) => t + (s.cartAdds || 0), 0);
+  const installs = stats.reduce((t, s) => t + (s.installs || 0), 0);
+  const avg = orders.length ? revenue / orders.length : 0;
+  const conv = visits ? Math.min(100, orders.length / visits * 100) : 0;
+  const itemsSold = orders.reduce((t, o) => t + (o.items || []).reduce((a, i) => a + (+i.qty || 0), 0), 0);
+  const kpi = (k, v, s) => `<div class="st-kpi"><div class="k">${k}</div><div class="v">${v}</div>${s ? `<div class="s">${s}</div>` : ''}</div>`;
+  document.getElementById('stKpis').innerHTML =
+    kpi('🧾 عدد الطلبات', orders.length, `${itemsSold} صنف مباع`) +
+    kpi('💰 إجمالي المبيعات', fmtMoney(revenue), '') +
+    kpi('📊 متوسط الطلب', fmtMoney(avg), '') +
+    kpi('👀 زيارات المنيو', visits, installs ? `${installs} تثبيت للتطبيق` : '') +
+    kpi('🛒 إضافات للسلة', cartAdds, '') +
+    kpi('🎯 نسبة التحويل', conv.toFixed(1) + '%', 'طلبات ÷ زيارات') +
+    kpi('🆕 طلبات جديدة الآن', ORDERS.filter(o => (o.status || 'new') === 'new').length, 'بانتظار التحضير') +
+    kpi('⏳ قيد التحضير', ORDERS.filter(o => o.status === 'preparing').length, '');
+
+  // ---- الطلبات حسب اليوم ----
+  const days = [];
+  let first = startKey;
+  if (statsRange === 0) {
+    const all = ORDERS.map(o => dayKey(orderDate(o))).concat(STATS.map(s => s.date).filter(Boolean)).sort();
+    first = all.length ? all[0] : todayKey;
+  }
+  let cur = new Date(first + 'T00:00:00');
+  const end = new Date(todayKey + 'T00:00:00');
+  while (cur <= end && days.length < 400) { days.push(dayKey(cur)); cur.setDate(cur.getDate() + 1); }
+  const shown = days.slice(-45);
+  const perDay = {};
+  orders.forEach(o => { const k = dayKey(orderDate(o)); (perDay[k] = perDay[k] || { n: 0, t: 0 }); perDay[k].n++; perDay[k].t += (+o.total || 0); });
+  const maxN = Math.max(1, ...shown.map(k => (perDay[k] || { n: 0 }).n));
+  document.getElementById('stDaily').innerHTML = orders.length ? `<div class="st-cols">${shown.map(k => {
+    const v = perDay[k] || { n: 0, t: 0 };
+    return `<div class="st-col" title="${k} — ${fmtMoney(v.t)}"><span class="st-v">${v.n || ''}</span><div class="st-colbar" style="height:${v.n ? Math.max(4, v.n / maxN * 100) : 1}%"></div><span class="st-d">${k.slice(5).replace('-', '/')}</span></div>`;
+  }).join('')}</div>` : '<div class="st-empty">لا توجد طلبات في هذه الفترة بعد.</div>';
+
+  // ---- الأصناف الأكثر طلباً + حسب القسم + الطاولات + الساعات ----
+  const byItem = {}, byCat = {}, byTable = {}, byHour = Array(24).fill(0);
+  orders.forEach(o => {
+    byHour[orderDate(o).getHours()]++;
+    const t = String(o.tableNumber || '').trim();
+    if (t) byTable[t] = (byTable[t] || 0) + 1;
+    (o.items || []).forEach(i => {
+      const q = +i.qty || 0, sub = +i.subtotal || (+i.price || 0) * q;
+      const it = byItem[i.name] = byItem[i.name] || { q: 0, t: 0 };
+      it.q += q; it.t += sub;
+      const ck = i.categoryId || '_';
+      const c = byCat[ck] = byCat[ck] || { q: 0, t: 0 };
+      c.q += q; c.t += sub;
+    });
+  });
+  document.getElementById('stTop').innerHTML = statsBars(
+    Object.entries(byItem).sort((a, b) => b[1].q - a[1].q).slice(0, 10).map(([n, v]) => ({ label: n, value: v.q, t: v.t })),
+    r => `${r.value} قطعة · ${fmtMoney(r.t)}`);
+  document.getElementById('stCats').innerHTML = statsBars(
+    Object.entries(byCat).sort((a, b) => b[1].t - a[1].t).map(([id, v]) => {
+      const c = CATEGORIES.find(x => x.id === id);
+      return { label: (c ? (c.icon || '') + ' ' + c.name : 'بدون قسم'), value: v.t, q: v.q };
+    }),
+    r => `${fmtMoney(r.value)} · ${r.q} صنف`);
+  document.getElementById('stTables').innerHTML = statsBars(
+    Object.entries(byTable).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([t, n]) => ({ label: 'طاولة ' + t, value: n })),
+    r => `${r.value} طلب`);
+
+  const maxH = Math.max(1, ...byHour);
+  const peak = byHour.indexOf(maxH);
+  document.getElementById('stHours').innerHTML = orders.length
+    ? `<div class="st-cols st-hours">${byHour.map((n, h) => `<div class="st-col" title="${h}:00 — ${n} طلب"><div class="st-colbar" style="height:${n ? Math.max(5, n / maxH * 100) : 1}%"></div><span class="st-d">${h}</span></div>`).join('')}</div>
+       <div class="st-pills"><span class="st-pill">ذروة الطلبات: الساعة ${peak}:00 (${maxH} طلب)</span></div>`
+    : '<div class="st-empty">لا توجد طلبات في هذه الفترة بعد.</div>';
+
+  // ---- مشاهدات وإضافات من إحصاءات المنيو ----
+  const sumMap = field => {
+    const m = {};
+    stats.forEach(s => { const o = s[field] || {}; Object.keys(o).forEach(id => { m[id] = (m[id] || 0) + (+o[id] || 0); }); });
+    return m;
+  };
+  const nameOf = id => { const it = ITEMS.find(x => x.id === id); return it ? it.name : null; };
+  const topOf = m => Object.entries(m).map(([id, n]) => ({ label: nameOf(id), value: n })).filter(r => r.label).sort((a, b) => b.value - a.value).slice(0, 10);
+  const none = '<div class="st-empty">لسا ما في بيانات — تبدأ بالتجمع مع أول زبائن يفتحون المنيو.</div>';
+  const v = topOf(sumMap('views')), a = topOf(sumMap('adds'));
+  document.getElementById('stViews').innerHTML = v.length ? statsBars(v, r => r.value + ' مشاهدة') : none;
+  document.getElementById('stAdds').innerHTML = a.length ? statsBars(a, r => r.value + ' مرة') : none;
+
+  // ---- حالة المنيو ----
+  const avail = ITEMS.filter(i => i.available !== false).length;
+  const noImg = ITEMS.filter(i => !i.image);
+  const emptyCats = CATEGORIES.filter(c => !ITEMS.some(i => i.categoryId === c.id));
+  document.getElementById('stMenu').innerHTML = `
+    <div class="st-menu-grid">
+      <div><b>${ITEMS.length}</b>إجمالي الأصناف</div>
+      <div><b>${CATEGORIES.length}</b>عدد الأقسام</div>
+      <div><b>${avail}</b>متوفر للزبائن</div>
+      <div><b>${ITEMS.length - avail}</b>مخفي / غير متوفر</div>
+    </div>
+    ${noImg.length ? `<div class="st-empty" style="margin-top:12px">📷 ${noImg.length} صنف بدون صورة:</div><div class="st-pills">${noImg.slice(0, 12).map(i => `<span class="st-pill">${escapeHtml(i.name)}</span>`).join('')}${noImg.length > 12 ? `<span class="st-pill">+${noImg.length - 12}</span>` : ''}</div>` : '<div class="st-empty" style="margin-top:12px">✅ كل الأصناف لها صور.</div>'}
+    ${emptyCats.length ? `<div class="st-empty" style="margin-top:10px">🗂️ أقسام فارغة: ${emptyCats.map(c => escapeHtml(c.name)).join('، ')}</div>` : ''}`;
+}
